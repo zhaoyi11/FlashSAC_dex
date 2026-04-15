@@ -4,7 +4,7 @@ import gymnasium as gym
 from omegaconf import OmegaConf
 
 from flash_rl.agents.base_agent import BaseAgent
-from flash_rl.types import NDArray
+from flash_rl.utils import NDArray
 
 
 def create_agent(

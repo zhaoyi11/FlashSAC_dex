@@ -15,7 +15,7 @@ from omegaconf import OmegaConf
 
 from flash_rl.agents import create_agent
 from flash_rl.envs.isaaclab import make_isaaclab_env
-from flash_rl.types import Tensor
+from flash_rl.utils import Tensor
 
 
 def play(args: argparse.Namespace) -> None:

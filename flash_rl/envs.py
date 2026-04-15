@@ -1,12 +1,16 @@
-from typing import Any, Union, cast
+from typing import Any, Union, cast, Optional
 
 import gymnasium as gym
 import numpy as np
+import numpy.typing as npt
 import torch
 from gymnasium.vector import VectorEnv
 from gymnasium.vector.utils import batch_space
 
-from ..types import F32NDArray, NDArray
+NDArray = npt.NDArray[Any]
+F32NDArray = npt.NDArray[np.float32]
+Tensor = Union[NDArray, torch.Tensor]
+
 
 # NOTE: There is no way to get the action bounds from the env, so we hardcode them here following FastTD3
 ACTION_BOUNDS = {
@@ -204,3 +208,40 @@ def make_isaaclab_env(
         headless=headless,
     )
     return env
+
+
+def create_envs(
+    env_type: str,
+    seed: int,
+    env_name: str,
+    num_train_envs: int,
+    num_eval_envs: int,
+    num_record_envs: int,
+    rescale_action: bool,
+    max_episode_steps: Optional[int],
+    **kwargs: Any,
+) -> tuple[
+    VectorEnv[NDArray, NDArray, NDArray],
+    VectorEnv[NDArray, NDArray, NDArray],
+    VectorEnv[NDArray, NDArray, NDArray],
+]:
+    # if mp.get_start_method(allow_none=True) != "spawn":
+    #     mp.set_start_method("spawn", force=True)
+
+    # from flash_rl.envs.isaaclab import make_isaaclab_env
+
+    assert rescale_action is None, "Unused hyperparameter in IsaacLab."
+    assert num_eval_envs is None, "Unused hyperparameter in IsaacLab."
+    assert num_record_envs is None, "Unused hyperparameter in IsaacLab."
+    train_env = make_isaaclab_env(
+        env_name=env_name,
+        num_envs=num_train_envs,
+        seed=seed,
+    )
+    # NOTE: IsaacLab/IsaacSim only supports one SimulationApp instance per process by design.
+    # See https://github.com/isaac-sim/IsaacLab/discussions/1241
+    eval_env = train_env
+    record_env = train_env
+
+
+    return train_env, eval_env, record_env

@@ -1,13 +1,12 @@
 import os
 from collections import deque
-from typing import Any, Optional, cast
+from typing import Any, MutableMapping, Optional, cast
 
 import gymnasium as gym
 import numpy as np
 import torch
 
-from flash_rl.buffers.base_buffer import BaseBuffer, Batch
-from flash_rl.types import NDArray
+from flash_rl.utils import NDArray, Tensor
 
 # Mapping from numpy dtypes to torch dtypes
 _NP_TO_TORCH_DTYPE: dict[np.dtype[Any], torch.dtype] = {
@@ -28,7 +27,10 @@ def _numpy_dtype_to_torch(dtype: Any) -> torch.dtype:
     return torch.float32
 
 
-class TorchUniformBuffer(BaseBuffer):
+Batch = MutableMapping[str, Tensor]
+
+
+class TorchUniformBuffer:
     """
     A uniform experience replay buffer using PyTorch tensors.
     Mirrors NpyUniformBuffer behavior exactly; data is stored on the given device.
@@ -44,16 +46,15 @@ class TorchUniformBuffer(BaseBuffer):
         min_length: int,
         sample_batch_size: int,
         device_type: str,
-    ):
-        super(TorchUniformBuffer, self).__init__(
-            observation_space,
-            action_space,
-            n_step,
-            gamma,
-            max_length,
-            min_length,
-            sample_batch_size,
-        )
+    ): 
+        self._observation_space = observation_space
+        self._action_space = action_space
+        self._max_length = max_length
+        self._min_length = min_length
+        self._n_step = n_step
+        self._gamma = gamma
+        self._sample_batch_size = sample_batch_size
+
         device_type = (
             device_type
             if device_type.startswith("cuda") and ":" in device_type

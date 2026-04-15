@@ -4,7 +4,7 @@ import gymnasium as gym
 import numpy as np
 
 from flash_rl.agents.base_agent import BaseAgent
-from flash_rl.types import NDArray, Tensor
+from flash_rl.utils import NDArray, Tensor
 
 Config = TypeVar("Config")
 

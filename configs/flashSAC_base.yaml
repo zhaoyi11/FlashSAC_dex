@@ -3,7 +3,7 @@
 ##################################################################################
 
 project_name: 'FlashRL'
-entity_name: 'draftrec'
+entity_name: 'aria-ic'
 group_name: 'test'
 exp_name: 'test'
 seed: 0

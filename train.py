@@ -19,11 +19,14 @@ import torch
 import tqdm
 from omegaconf import OmegaConf
 
-from flash_rl.agents import create_agent
-from flash_rl.common import create_logger
+# from flash_rl.agents import create_agent
+from flash_rl.flash_sac import create_agent
+
+# from flash_rl.common import create_logger
+from flash_rl.utils import WandbTrainerLogger
 from flash_rl.envs import create_envs
 from flash_rl.evaluation import evaluate, record_video
-from flash_rl.types import Tensor
+from flash_rl.utils import Tensor
 
 
 def run(args: argparse.Namespace) -> None:
@@ -88,7 +91,7 @@ def run(args: argparse.Namespace) -> None:
     # train
     #############################
 
-    logger = create_logger(cfg)
+    logger = WandbTrainerLogger(cfg)
 
     # load model if given
     script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))

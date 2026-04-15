@@ -4,7 +4,7 @@ import numpy as np
 from gymnasium.vector import VectorEnv
 
 from .agents.base_agent import BaseAgent
-from .types import NDArray, Tensor
+from .utils import NDArray, Tensor
 
 
 def evaluate(

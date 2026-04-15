@@ -23,8 +23,8 @@ from flash_rl.agents.flashSAC.update import (
 from flash_rl.agents.utils.network import Network
 from flash_rl.agents.utils.reward_normalization import RewardNormalizer
 from flash_rl.agents.utils.scheduler import warmup_cosine_decay_scheduler
-from flash_rl.buffers.torch_buffer import TorchUniformBuffer
-from flash_rl.types import NDArray, Tensor
+from flash_rl.buffers import TorchUniformBuffer
+from flash_rl.utils import NDArray, Tensor
 
 
 @dataclass
@@ -329,7 +329,9 @@ def _resolve_compile_mode(mode: str) -> str:
         return mode
     major, minor = (int(x) for x in torch.__version__.split(".")[:2])
     if (major, minor) >= (2, 9):
-        return "max-autotune"
+        # `max-autotune` turns on Inductor CUDA graphs; those can hit cudagraph-tree
+        # pool accounting bugs on AOT backward + AMP. Prefer autotuning without graphs.
+        return "max-autotune-no-cudagraphs"
     return "reduce-overhead"
 
 

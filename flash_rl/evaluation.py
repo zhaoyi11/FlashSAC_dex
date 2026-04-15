@@ -3,12 +3,12 @@ from typing import Any, MutableMapping
 import numpy as np
 from gymnasium.vector import VectorEnv
 
-from .agents.base_agent import BaseAgent
+from flash_rl.agent import FlashSACAgent
 from .utils import NDArray, Tensor
 
 
 def evaluate(
-    agent: BaseAgent[Any],
+    agent: FlashSACAgent,
     env: VectorEnv[NDArray, NDArray, NDArray],
     num_episodes: int,
     env_type: str,
@@ -89,7 +89,7 @@ def evaluate(
 
 
 def record_video(
-    agent: BaseAgent[Any],
+    agent: FlashSACAgent,
     env: VectorEnv[NDArray, NDArray, NDArray],
     num_episodes: int,
     env_type: str,

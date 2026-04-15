@@ -1,5 +1,5 @@
 from typing import Any, Union, Optional, Callable
-
+import random
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -338,3 +338,32 @@ class RunningMeanStd:
             running_count=self.count,
             epsilon=self.epsilon,
         )
+
+
+def add_prefix_to_keys(d: dict[str, Any], prefix: str) -> dict[str, Any]:
+    return {f"{prefix}/{k}": v for k, v in d.items()}
+
+
+def seeding(seed: int) -> None:
+    # Seeding
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
+
+def resolve_compile_mode(mode: str) -> str:
+    """Resolve 'auto' compile mode based on the installed torch version."""
+    if mode != "auto":
+        return mode
+    major, minor = (int(x) for x in torch.__version__.split(".")[:2])
+    if (major, minor) >= (2, 9):
+        # `max-autotune` turns on Inductor CUDA graphs; those can hit cudagraph-tree
+        # pool accounting bugs on AOT backward + AMP. Prefer autotuning without graphs.
+        return "max-autotune-no-cudagraphs"
+    return "reduce-overhead"

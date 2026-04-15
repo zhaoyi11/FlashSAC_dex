@@ -19,8 +19,9 @@ import torch
 import tqdm
 from omegaconf import OmegaConf
 
-# from flash_rl.agents import create_agent
-from flash_rl.flash_sac import create_agent
+import flash_rl.utils as utils
+from flash_rl.agent import create_agent
+# from flash_rl.flash_sac import create_agent
 
 # from flash_rl.common import create_logger
 from flash_rl.utils import WandbTrainerLogger
@@ -51,17 +52,7 @@ def run(args: argparse.Namespace) -> None:
     ###############################
 
     # Set random seed
-    random.seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    torch.manual_seed(cfg.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(cfg.seed)
-
-    if torch.cuda.is_available():
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.set_float32_matmul_precision("high")
+    utils.seeding(cfg.seed)
 
     #############################
     # envs

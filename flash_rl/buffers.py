@@ -1,6 +1,7 @@
 import io
 import pathlib
 import random
+import threading
 import time
 import traceback
 from collections import deque
@@ -34,18 +35,35 @@ def _numpy_dtype_to_torch(dtype: Any) -> torch.dtype:
 Batch = MutableMapping[str, Tensor]
 
 DATA_KEYS = ("observation", "action", "reward", "terminated", "truncated", "next_observation")
+# Keys stored per step in the per-env accumulation buffer. `next_observation`
+# is omitted: within an episode next_obs[t] == obs[t+1], and the terminal
+# next_obs is appended as an extra trailing row on the "observation" array.
+STEP_KEYS = ("observation", "action", "reward", "terminated", "truncated")
 
 
 def episode_len(episode: dict[str, np.ndarray]) -> int:
-    return next(iter(episode.values())).shape[0]
+    # Use "reward" (length N) rather than the first key, since "observation"
+    # has shape (N+1, ...) in our collapsed-next-obs layout.
+    return int(episode["reward"].shape[0])
 
 
 def _save_episode(episode: dict[str, np.ndarray], fn: pathlib.Path) -> None:
     with io.BytesIO() as bs:
-        np.savez(bs, **episode)
+        np.savez_compressed(bs, **episode)
         bs.seek(0)
         with fn.open("wb") as f:
             f.write(bs.read())
+
+
+def _save_and_release(
+    episode: dict[str, np.ndarray],
+    fn: pathlib.Path,
+    sem: "threading.BoundedSemaphore",
+) -> None:
+    try:
+        _save_episode(episode, fn)
+    finally:
+        sem.release()
 
 
 def _load_episode(fn: pathlib.Path) -> dict[str, np.ndarray]:
@@ -80,40 +98,42 @@ class ReplayBufferStorage:
         action_shape: tuple[int, ...] = (1,),
         n_step: int = 3,
         gamma: float = 0.99,
-        ring_capacity: int = 204_800,
+        ring_capacity: int = 0,
         min_length: int = 100_000,
+        max_in_flight_writes: int = 8,
     ) -> None:
         self._replay_dir = pathlib.Path(replay_dir).expanduser()
         self._replay_dir.mkdir(parents=True, exist_ok=True)
         self._num_envs = num_envs
 
-        self._batch_buffer: list[dict[str, np.ndarray]] = []
-        self._episode_starts = np.zeros(num_envs, dtype=np.int64)
-        self._base_idx = 0
-        self._step_idx = 0
+        self._per_env_buffer: list[list[dict[str, np.ndarray]]] = [[] for _ in range(num_envs)]
 
         self._writer = ThreadPoolExecutor(max_workers=2)
         self._pending: list[Future[None]] = []
+        # Backpressure: cap episodes in flight so that a burst of simultaneous
+        # env resets (common in IsaacLab at fixed episode length) cannot queue
+        # thousands of fully materialized episodes while two writer threads drain.
+        self._write_sem = threading.BoundedSemaphore(max_in_flight_writes)
 
-        # n-step deque (same done-mask algorithm as original TorchUniformBuffer)
         self._n_step = n_step
         self._gamma = np.float32(gamma)
-        self._n_step_deque: deque[dict[str, np.ndarray]] = deque(maxlen=n_step)
-
-        # Shared-memory ring buffer for in-progress episode data.
-        # torch share_memory_() places tensors in /dev/shm so DataLoader
-        # worker processes can read them without IPC copies.
-        m = ring_capacity
-        self._ring_capacity = m
         self._min_length = min_length
-        self._ring_obs = torch.empty((m, *observation_shape), dtype=torch.float32).share_memory_()
-        self._ring_next_obs = torch.empty((m, *observation_shape), dtype=torch.float32).share_memory_()
-        self._ring_action = torch.empty((m, *action_shape), dtype=torch.float32).share_memory_()
-        self._ring_reward = torch.empty(m, dtype=torch.float32).share_memory_()
-        self._ring_terminated = torch.empty(m, dtype=torch.float32).share_memory_()
-        self._ring_truncated = torch.empty(m, dtype=torch.float32).share_memory_()
-        # meta[0] = write index, meta[1] = valid count
-        self._ring_meta = torch.zeros(2, dtype=torch.long).share_memory_()
+        self._ring_capacity = int(ring_capacity)
+
+        if self._ring_capacity > 0:
+            # Shared-memory ring buffer for low-latency sampling of in-progress
+            # data. torch.share_memory_() places tensors in /dev/shm so
+            # DataLoader worker processes can read them without IPC copies.
+            m = self._ring_capacity
+            self._n_step_deque: deque[dict[str, np.ndarray]] = deque(maxlen=n_step)
+            self._ring_obs = torch.empty((m, *observation_shape), dtype=torch.float32).share_memory_()
+            self._ring_next_obs = torch.empty((m, *observation_shape), dtype=torch.float32).share_memory_()
+            self._ring_action = torch.empty((m, *action_shape), dtype=torch.float32).share_memory_()
+            self._ring_reward = torch.empty(m, dtype=torch.float32).share_memory_()
+            self._ring_terminated = torch.empty(m, dtype=torch.float32).share_memory_()
+            self._ring_truncated = torch.empty(m, dtype=torch.float32).share_memory_()
+            # meta[0] = write index, meta[1] = valid count
+            self._ring_meta = torch.zeros(2, dtype=torch.long).share_memory_()
 
         self._preload()
 
@@ -128,8 +148,11 @@ class ReplayBufferStorage:
     def num_episodes(self) -> int:
         return self._num_episodes
 
-    def get_shared_ring(self) -> dict[str, torch.Tensor]:
-        """Return references to the shared-memory ring buffer tensors."""
+    def get_shared_ring(self) -> Optional[dict[str, torch.Tensor]]:
+        """Return references to the shared-memory ring buffer tensors, or
+        None when the ring is disabled (ring_capacity=0)."""
+        if self._ring_capacity == 0:
+            return None
         return {
             "observation": self._ring_obs,
             "next_observation": self._ring_next_obs,
@@ -141,7 +164,8 @@ class ReplayBufferStorage:
         }
 
     def can_sample(self) -> bool:
-        return int(self._ring_meta[1].item()) >= self._min_length
+        ring_count = int(self._ring_meta[1].item()) if self._ring_capacity > 0 else 0
+        return ring_count + self._num_transitions >= self._min_length
 
     # ------------------------------------------------------------------
     # n-step computation (identical to original TorchUniformBuffer logic)
@@ -200,8 +224,8 @@ class ReplayBufferStorage:
         """Add a batched transition (num_envs, ...) and save completed episodes.
 
         Two parallel data paths from the same incoming batch:
-          1. n-step deque -> shared ring buffer  (immediate, for workers)
-          2. batch_buffer -> episode extraction -> disk  (on episode done)
+          1. n-step deque -> shared ring buffer  (optional; immediate, for workers)
+          2. per-env buffer -> episode extraction -> disk  (on episode done)
         """
         batch: dict[str, np.ndarray] = {}
         for key in DATA_KEYS:
@@ -214,39 +238,33 @@ class ReplayBufferStorage:
             else:
                 batch[key] = v
 
-        # PATH 1: n-step deque -> shared ring buffer
-        self._n_step_deque.append(batch)
-        if len(self._n_step_deque) >= self._n_step:
-            processed = self._compute_nstep()
-            self._write_ring(processed)
+        # PATH 1: n-step deque -> shared ring buffer (only if ring enabled)
+        if self._ring_capacity > 0:
+            self._n_step_deque.append(batch)
+            if len(self._n_step_deque) >= self._n_step:
+                processed = self._compute_nstep()
+                self._write_ring(processed)
 
-        # PATH 2: episode accumulation -> disk (unchanged)
-        self._batch_buffer.append(batch)
-        self._step_idx += 1
-
+        # PATH 2: per-env accumulation -> disk
+        # Per step we store only STEP_KEYS (no next_observation); the terminal
+        # next_observation is appended as an extra trailing row on the
+        # "observation" array when the episode completes.
         done = batch["terminated"].astype(bool) | batch["truncated"].astype(bool)
-        done_indices = np.nonzero(done)[0]
-
-        for env_idx in done_indices:
-            env_idx_int = int(env_idx)
-            abs_start = int(self._episode_starts[env_idx_int])
-            buf_start = abs_start - self._base_idx
-            buf_end = self._step_idx - self._base_idx
-
-            episode = {
-                key: np.stack(
-                    [self._batch_buffer[t][key][env_idx_int] for t in range(buf_start, buf_end)]
-                )
-                for key in DATA_KEYS
-            }
-            self._episode_starts[env_idx_int] = self._step_idx
-            self._store_episode(episode)
-
-        min_start = int(self._episode_starts.min())
-        if min_start > self._base_idx:
-            trim = min_start - self._base_idx
-            del self._batch_buffer[:trim]
-            self._base_idx = min_start
+        for i in range(self._num_envs):
+            self._per_env_buffer[i].append({key: batch[key][i].copy() for key in STEP_KEYS})
+            if done[i]:
+                env_buf = self._per_env_buffer[i]
+                obs_stack = np.stack([t["observation"] for t in env_buf])
+                terminal = batch["next_observation"][i].copy()[None]
+                episode = {
+                    "observation": np.concatenate([obs_stack, terminal], axis=0),
+                    "action": np.stack([t["action"] for t in env_buf]),
+                    "reward": np.stack([t["reward"] for t in env_buf]),
+                    "terminated": np.stack([t["terminated"] for t in env_buf]),
+                    "truncated": np.stack([t["truncated"] for t in env_buf]),
+                }
+                self._per_env_buffer[i] = []
+                self._store_episode(episode)
 
     def _preload(self) -> None:
         self._num_episodes = 0
@@ -262,7 +280,11 @@ class ReplayBufferStorage:
         self._num_episodes += 1
         self._num_transitions += eps_len
         path = _episode_path(self._replay_dir, eps_idx)
-        fut = self._writer.submit(_save_episode, episode, path)
+        # Backpressure on the add() caller: block here if too many episode
+        # dicts are already sitting in the writer queue. Prevents a
+        # synchronized-reset burst from materializing thousands of episodes.
+        self._write_sem.acquire()
+        fut = self._writer.submit(_save_and_release, episode, path, self._write_sem)
         self._pending.append(fut)
         if len(self._pending) > 64:
             self._pending = [f for f in self._pending if not f.done()]
@@ -331,7 +353,7 @@ class ReplayBuffer(IterableDataset):
         episode["n_step_reward"] = n_rewards
         episode["n_step_terminated"] = episode["terminated"][indices].astype(np.float32)
         episode["n_step_truncated"] = episode["truncated"][indices].astype(np.float32)
-        episode["n_step_next_observation"] = episode["next_observation"][indices]
+        episode["n_step_indices"] = indices.astype(np.int32)
 
     def _sample_episode(self) -> tuple[pathlib.Path, dict[str, np.ndarray]]:
         if self._cum_weights_dirty:
@@ -421,16 +443,23 @@ class ReplayBuffer(IterableDataset):
         }
 
     def _sample_from_episodes(self) -> dict[str, np.ndarray]:
-        """Sample a single transition from disk-loaded episodes."""
+        """Sample a single transition from disk-loaded episodes.
+
+        Episodes store "observation" with shape (ep_len + 1, ...); the trailing
+        row is the terminal next-obs.  next_observation is recovered by
+        indexing `observation[nidx + 1]` where `nidx` is the clipped end of
+        the n-step window.
+        """
         _eps_fn, episode = self._sample_episode()
         idx = np.random.randint(0, episode_len(episode))
+        nidx = int(episode["n_step_indices"][idx])
         return {
             "observation": episode["observation"][idx],
             "action": episode["action"][idx],
             "reward": episode["n_step_reward"][idx],
             "terminated": episode["n_step_terminated"][idx],
             "truncated": episode["n_step_truncated"][idx],
-            "next_observation": episode["n_step_next_observation"][idx],
+            "next_observation": episode["observation"][nidx + 1],
         }
 
     def _sample(self) -> dict[str, np.ndarray]:

@@ -1,12 +1,11 @@
-import datetime
 import io
 import pathlib
 import random
 import time
 import traceback
-import uuid
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, MutableMapping
+from typing import Any, MutableMapping, Optional
 
 import numpy as np
 import torch
@@ -67,9 +66,23 @@ class ReplayBufferStorage:
     episodes as .npz files to disk asynchronously.  Files are named by
     sequential integer index so DataLoader workers can discover new
     episodes via O(1) stat() probes instead of O(N) directory scans.
+
+    Additionally maintains a small shared-memory ring buffer fed by an
+    n-step deque so that DataLoader workers can sample from in-progress
+    episode data with only n_step steps of latency.
     """
 
-    def __init__(self, replay_dir: str, num_envs: int) -> None:
+    def __init__(
+        self,
+        replay_dir: str,
+        num_envs: int,
+        observation_shape: tuple[int, ...] = (1,),
+        action_shape: tuple[int, ...] = (1,),
+        n_step: int = 3,
+        gamma: float = 0.99,
+        ring_capacity: int = 204_800,
+        min_length: int = 100_000,
+    ) -> None:
         self._replay_dir = pathlib.Path(replay_dir).expanduser()
         self._replay_dir.mkdir(parents=True, exist_ok=True)
         self._num_envs = num_envs
@@ -81,6 +94,26 @@ class ReplayBufferStorage:
 
         self._writer = ThreadPoolExecutor(max_workers=2)
         self._pending: list[Future[None]] = []
+
+        # n-step deque (same done-mask algorithm as original TorchUniformBuffer)
+        self._n_step = n_step
+        self._gamma = np.float32(gamma)
+        self._n_step_deque: deque[dict[str, np.ndarray]] = deque(maxlen=n_step)
+
+        # Shared-memory ring buffer for in-progress episode data.
+        # torch share_memory_() places tensors in /dev/shm so DataLoader
+        # worker processes can read them without IPC copies.
+        m = ring_capacity
+        self._ring_capacity = m
+        self._min_length = min_length
+        self._ring_obs = torch.empty((m, *observation_shape), dtype=torch.float32).share_memory_()
+        self._ring_next_obs = torch.empty((m, *observation_shape), dtype=torch.float32).share_memory_()
+        self._ring_action = torch.empty((m, *action_shape), dtype=torch.float32).share_memory_()
+        self._ring_reward = torch.empty(m, dtype=torch.float32).share_memory_()
+        self._ring_terminated = torch.empty(m, dtype=torch.float32).share_memory_()
+        self._ring_truncated = torch.empty(m, dtype=torch.float32).share_memory_()
+        # meta[0] = write index, meta[1] = valid count
+        self._ring_meta = torch.zeros(2, dtype=torch.long).share_memory_()
 
         self._preload()
 
@@ -95,11 +128,80 @@ class ReplayBufferStorage:
     def num_episodes(self) -> int:
         return self._num_episodes
 
+    def get_shared_ring(self) -> dict[str, torch.Tensor]:
+        """Return references to the shared-memory ring buffer tensors."""
+        return {
+            "observation": self._ring_obs,
+            "next_observation": self._ring_next_obs,
+            "action": self._ring_action,
+            "reward": self._ring_reward,
+            "terminated": self._ring_terminated,
+            "truncated": self._ring_truncated,
+            "meta": self._ring_meta,
+        }
+
+    def can_sample(self) -> bool:
+        return int(self._ring_meta[1].item()) >= self._min_length
+
+    # ------------------------------------------------------------------
+    # n-step computation (identical to original TorchUniformBuffer logic)
+    # ------------------------------------------------------------------
+
+    def _compute_nstep(self) -> dict[str, np.ndarray]:
+        oldest = self._n_step_deque[0]
+        newest = self._n_step_deque[-1]
+
+        n_reward = newest["reward"].astype(np.float32).copy()
+        n_terminated = newest["terminated"].astype(np.float32).copy()
+        n_truncated = newest["truncated"].astype(np.float32).copy()
+        n_next_obs = newest["next_observation"].copy()
+
+        for i in reversed(range(self._n_step - 1)):
+            t = self._n_step_deque[i]
+            done = (t["terminated"].astype(bool) | t["truncated"].astype(bool)).astype(np.float32)
+            n_reward = t["reward"].astype(np.float32) + self._gamma * n_reward * (1.0 - done)
+            mask = done.astype(bool)
+            n_terminated[mask] = t["terminated"][mask].astype(np.float32)
+            n_truncated[mask] = t["truncated"][mask].astype(np.float32)
+            n_next_obs[mask] = t["next_observation"][mask]
+
+        return {
+            "observation": oldest["observation"],
+            "action": oldest["action"],
+            "reward": n_reward,
+            "terminated": n_terminated,
+            "truncated": n_truncated,
+            "next_observation": n_next_obs,
+        }
+
+    def _write_ring(self, processed: dict[str, np.ndarray]) -> None:
+        n = processed["observation"].shape[0]
+        idx = int(self._ring_meta[0].item())
+        end = idx + n
+        if end <= self._ring_capacity:
+            s = slice(idx, end)
+        else:
+            s = (torch.arange(n) + idx) % self._ring_capacity
+        self._ring_obs[s] = torch.from_numpy(processed["observation"])
+        self._ring_next_obs[s] = torch.from_numpy(processed["next_observation"])
+        self._ring_action[s] = torch.from_numpy(processed["action"])
+        self._ring_reward[s] = torch.from_numpy(processed["reward"])
+        self._ring_terminated[s] = torch.from_numpy(processed["terminated"])
+        self._ring_truncated[s] = torch.from_numpy(processed["truncated"])
+        count = int(self._ring_meta[1].item())
+        self._ring_meta[0] = (idx + n) % self._ring_capacity
+        self._ring_meta[1] = min(count + n, self._ring_capacity)
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
     def add(self, transition: MutableMapping[str, Any]) -> None:
         """Add a batched transition (num_envs, ...) and save completed episodes.
 
-        Batch-converts data once per key (6 ops) instead of per-env (6*num_envs).
-        Only iterates over done envs for episode extraction.
+        Two parallel data paths from the same incoming batch:
+          1. n-step deque -> shared ring buffer  (immediate, for workers)
+          2. batch_buffer -> episode extraction -> disk  (on episode done)
         """
         batch: dict[str, np.ndarray] = {}
         for key in DATA_KEYS:
@@ -112,6 +214,13 @@ class ReplayBufferStorage:
             else:
                 batch[key] = v
 
+        # PATH 1: n-step deque -> shared ring buffer
+        self._n_step_deque.append(batch)
+        if len(self._n_step_deque) >= self._n_step:
+            processed = self._compute_nstep()
+            self._write_ring(processed)
+
+        # PATH 2: episode accumulation -> disk (unchanged)
         self._batch_buffer.append(batch)
         self._step_idx += 1
 
@@ -179,6 +288,7 @@ class ReplayBuffer(IterableDataset):
         gamma: float,
         fetch_every: int,
         save_snapshot: bool = True,
+        shared_ring: Optional[dict[str, torch.Tensor]] = None,
     ) -> None:
         self._replay_dir = pathlib.Path(replay_dir).expanduser()
         self._size = 0
@@ -195,6 +305,7 @@ class ReplayBuffer(IterableDataset):
         self._samples_since_last_fetch = fetch_every
         self._save_snapshot = save_snapshot
         self._next_fetch_idx = 0
+        self._shared_ring = shared_ring
 
     def _precompute_nstep(self, episode: dict[str, np.ndarray]) -> None:
         """Vectorized n-step return pre-computation for the entire episode.
@@ -290,22 +401,29 @@ class ReplayBuffer(IterableDataset):
                 consecutive_misses += 1
             probe_idx += 1
 
-    def _sample(self) -> dict[str, np.ndarray]:
-        try:
-            self._try_fetch()
-        except Exception:
-            traceback.print_exc()
-        self._samples_since_last_fetch += 1
+    def _sample_from_ring(self, ring_count: int) -> dict[str, np.ndarray]:
+        """Sample a single transition from the shared-memory ring buffer."""
+        ring = self._shared_ring
+        assert ring is not None
+        cap = ring["observation"].shape[0]
+        if ring_count >= cap:
+            idx = np.random.randint(0, cap)
+        else:
+            write_idx = int(ring["meta"][0].item())
+            idx = (write_idx - ring_count + np.random.randint(0, ring_count)) % cap
+        return {
+            "observation": ring["observation"][idx].numpy(),
+            "action": ring["action"][idx].numpy(),
+            "reward": ring["reward"][idx].numpy(),
+            "terminated": ring["terminated"][idx].numpy(),
+            "truncated": ring["truncated"][idx].numpy(),
+            "next_observation": ring["next_observation"][idx].numpy(),
+        }
 
-        while not self._episode_fns:
-            self._samples_since_last_fetch = self._fetch_every
-            self._try_fetch()
-            if not self._episode_fns:
-                time.sleep(0.1)
-
+    def _sample_from_episodes(self) -> dict[str, np.ndarray]:
+        """Sample a single transition from disk-loaded episodes."""
         _eps_fn, episode = self._sample_episode()
         idx = np.random.randint(0, episode_len(episode))
-
         return {
             "observation": episode["observation"][idx],
             "action": episode["action"][idx],
@@ -314,6 +432,41 @@ class ReplayBuffer(IterableDataset):
             "truncated": episode["n_step_truncated"][idx],
             "next_observation": episode["n_step_next_observation"][idx],
         }
+
+    def _sample(self) -> dict[str, np.ndarray]:
+        try:
+            self._try_fetch()
+        except Exception:
+            traceback.print_exc()
+        self._samples_since_last_fetch += 1
+
+        ring_count = 0
+        if self._shared_ring is not None:
+            ring_count = int(self._shared_ring["meta"][1].item())
+
+        # Wait until we have data from either pool.
+        while not self._episode_fns and ring_count == 0:
+            self._samples_since_last_fetch = self._fetch_every
+            self._try_fetch()
+            if self._shared_ring is not None:
+                ring_count = int(self._shared_ring["meta"][1].item())
+            if not self._episode_fns and ring_count == 0:
+                time.sleep(0.1)
+
+        # Proportional sampling: probability of each pool is proportional
+        # to the number of valid transitions it holds, giving approximate
+        # uniformity across all available data.
+        disk_size = self._size
+        total = disk_size + ring_count
+
+        if total == 0:
+            time.sleep(0.1)
+            return self._sample()
+
+        if ring_count > 0 and (disk_size == 0 or random.random() < ring_count / total):
+            return self._sample_from_ring(ring_count)
+        else:
+            return self._sample_from_episodes()
 
     def __iter__(self):  # type: ignore[override]
         while True:
@@ -326,6 +479,12 @@ def _worker_init_fn(worker_id: int) -> None:
     random.seed(int(seed))
 
 
+def _numpy_collate(batch: list[dict[str, np.ndarray]]) -> dict[str, torch.Tensor]:
+    """Stack numpy arrays first, then convert to tensor once (avoids slow per-element conversion)."""
+    keys = batch[0].keys()
+    return {k: torch.from_numpy(np.stack([b[k] for b in batch])) for k in keys}
+
+
 def make_replay_loader(
     replay_dir: str,
     max_size: int,
@@ -335,6 +494,7 @@ def make_replay_loader(
     gamma: float,
     fetch_every: int = 1000,
     save_snapshot: bool = True,
+    shared_ring: Optional[dict[str, torch.Tensor]] = None,
 ) -> torch.utils.data.DataLoader:
     max_size_per_worker = max_size // max(1, num_workers)
 
@@ -346,6 +506,7 @@ def make_replay_loader(
         gamma=gamma,
         fetch_every=fetch_every,
         save_snapshot=save_snapshot,
+        shared_ring=shared_ring,
     )
 
     loader = torch.utils.data.DataLoader(
@@ -354,5 +515,6 @@ def make_replay_loader(
         num_workers=num_workers,
         pin_memory=True,
         worker_init_fn=_worker_init_fn,
+        collate_fn=_numpy_collate,
     )
     return loader

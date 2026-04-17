@@ -363,6 +363,7 @@ class FlashSACConfig:
     num_replay_workers: int
     fetch_every: int
     num_envs: int
+    ring_capacity: int
 
     learning_rate_init: float
     learning_rate_peak: float
@@ -719,10 +720,19 @@ class FlashSACAgent:
                 device=self._device,
             )
 
-        # Replay buffer (episode-based, disk-backed)
+        # Replay buffer (episode-based, disk-backed + shared ring)
+        # observation_space.shape is (num_envs, obs_dim); ring stores per-env transitions
+        obs_shape = (self._critic_observation_dim,)
+        act_shape = (self._action_dim,)
         self._replay_storage = ReplayBufferStorage(
             replay_dir=self._cfg.replay_dir,
             num_envs=self._cfg.num_envs,
+            observation_shape=obs_shape,
+            action_shape=act_shape,
+            n_step=self._cfg.n_step,
+            gamma=self._cfg.gamma,
+            ring_capacity=self._cfg.ring_capacity,
+            min_length=self._cfg.buffer_min_length,
         )
         self._replay_loader = make_replay_loader(
             replay_dir=self._cfg.replay_dir,
@@ -732,6 +742,7 @@ class FlashSACAgent:
             n_step=self._cfg.n_step,
             gamma=self._cfg.gamma,
             fetch_every=self._cfg.fetch_every,
+            shared_ring=self._replay_storage.get_shared_ring(),
         )
         self._replay_iter: iter = None  # type: ignore[assignment]
 
@@ -783,7 +794,7 @@ class FlashSACAgent:
             )
 
     def can_start_training(self) -> bool:
-        return len(self._replay_storage) >= self._cfg.buffer_min_length
+        return self._replay_storage.can_sample()
 
     def update(self) -> dict[str, Any]:
         if self._replay_iter is None:

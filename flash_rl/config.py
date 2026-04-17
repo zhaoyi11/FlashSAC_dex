@@ -47,6 +47,7 @@ class AgentConfig:
     num_replay_workers: int = 8
     fetch_every: int = 1000
     num_envs: int = 1024
+    ring_capacity: int = 204_800
 
     learning_rate_init: float = 3e-4
     learning_rate_peak: float = 3e-4

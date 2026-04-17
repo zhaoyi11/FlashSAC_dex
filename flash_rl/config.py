@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass, field
 from typing import Any, Optional, Literal
 from datetime import datetime
@@ -41,6 +42,11 @@ class AgentConfig:
     buffer_min_length: int = 100_000
     buffer_device_type: str = "cuda"
     sample_batch_size: int = 2048
+
+    replay_dir: str = "replay_buffer"
+    num_replay_workers: int = 8
+    fetch_every: int = 1000
+    num_envs: int = 1024
 
     learning_rate_init: float = 3e-4
     learning_rate_peak: float = 3e-4
@@ -136,9 +142,11 @@ class Config:
         self.agent_cfg.seed = self.seed
         self.agent_cfg.gamma = self.agent_cfg.gamma
         self.agent_cfg.n_step = self.agent_cfg.n_step
+        self.agent_cfg.num_envs = self.env_cfg.num_train_envs
 
         timestamp = datetime.now().strftime("%m%d-%H%M%S")
         self.save_path = f"models/{self.group_name}/{self.exp_name}/{self.env_cfg.env_name}/seed{self.seed}-{timestamp}"
+        self.agent_cfg.replay_dir = os.path.join(self.save_path, self.agent_cfg.replay_dir)
 
         num_update_steps = self.num_update_steps
         if self.agent_cfg.learning_rate_warmup_step is None:

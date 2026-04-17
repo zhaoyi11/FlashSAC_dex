@@ -18,7 +18,7 @@ from flash_rl.models import (
 
 from flash_rl.utils import RewardNormalizer
 from flash_rl.utils import warmup_cosine_decay_scheduler
-from flash_rl.buffers import TorchUniformBuffer
+from flash_rl.buffers import ReplayBufferStorage, make_replay_loader
 from flash_rl.utils import NDArray, Tensor
 import flash_rl.utils as utils
 
@@ -358,6 +358,11 @@ class FlashSACConfig:
     buffer_min_length: int
     buffer_device_type: str
     sample_batch_size: int
+
+    replay_dir: str
+    num_replay_workers: int
+    fetch_every: int
+    num_envs: int
 
     learning_rate_init: float
     learning_rate_peak: float
@@ -714,17 +719,21 @@ class FlashSACAgent:
                 device=self._device,
             )
 
-        # Replay buffer
-        self._replay_buffer = TorchUniformBuffer(
-            observation_space=observation_space,
-            action_space=action_space,
+        # Replay buffer (episode-based, disk-backed)
+        self._replay_storage = ReplayBufferStorage(
+            replay_dir=self._cfg.replay_dir,
+            num_envs=self._cfg.num_envs,
+        )
+        self._replay_loader = make_replay_loader(
+            replay_dir=self._cfg.replay_dir,
+            max_size=self._cfg.buffer_max_length,
+            batch_size=self._cfg.sample_batch_size,
+            num_workers=self._cfg.num_replay_workers,
             n_step=self._cfg.n_step,
             gamma=self._cfg.gamma,
-            max_length=self._cfg.buffer_max_length,
-            min_length=self._cfg.buffer_min_length,
-            sample_batch_size=self._cfg.sample_batch_size,
-            device_type=self._cfg.buffer_device_type,
+            fetch_every=self._cfg.fetch_every,
         )
+        self._replay_iter: iter = None  # type: ignore[assignment]
 
     def sample_actions(
         self,
@@ -762,8 +771,7 @@ class FlashSACAgent:
         return actions.cpu().numpy()
 
     def process_transition(self, transition: MutableMapping[str, Tensor]) -> None:
-        # add to replay buffer
-        self._replay_buffer.add(transition)
+        self._replay_storage.add(transition)
 
         # update reward normalizer
         if self._cfg.normalize_reward:
@@ -775,10 +783,12 @@ class FlashSACAgent:
             )
 
     def can_start_training(self) -> bool:
-        return self._replay_buffer.can_sample()
+        return len(self._replay_storage) >= self._cfg.buffer_min_length
 
     def update(self) -> dict[str, Any]:
-        batch = cast(dict[str, torch.Tensor], self._replay_buffer.sample())
+        if self._replay_iter is None:
+            self._replay_iter = iter(self._replay_loader)
+        batch = cast(dict[str, torch.Tensor], next(self._replay_iter))
 
         for k, v in batch.items():
             batch[k] = v.to(self._device, non_blocking=True)
@@ -836,8 +846,11 @@ class FlashSACAgent:
         print(f"\033[32m[FlashSAC]\033[0m Successfully saved checkpoint {self._update_step} at {path}.")
 
     def save_replay_buffer(self, path: str) -> None:
-        self._replay_buffer.save(os.path.join(path, "replay_buffer.pt"))
-        print(f"\033[32m[FlashSAC]\033[0m Successfully saved replay buffer at {path}.")
+        print(
+            f"\033[32m[FlashSAC]\033[0m Replay buffer episodes are persisted at "
+            f"{self._replay_storage.replay_dir} ({len(self._replay_storage)} transitions, "
+            f"{self._replay_storage.num_episodes} episodes)."
+        )
 
     def load(self, path: str) -> None:
         load_optimizer = self._cfg.load_optimizer
@@ -861,8 +874,10 @@ class FlashSACAgent:
         print(f"\033[32m[FlashSAC]\033[0m Successfully loaded checkpoint from {path}.")
 
     def load_replay_buffer(self, path: str) -> None:
-        self._replay_buffer.load(os.path.join(path, "replay_buffer.pt"))
-        print(f"\033[32m[FlashSAC]\033[0m Successfully loaded replay buffer from {path}.")
+        print(
+            f"\033[32m[FlashSAC]\033[0m Episode-based replay buffer loads from disk automatically. "
+            f"Episodes at {self._replay_storage.replay_dir}."
+        )
 
     def get_metrics(self) -> dict[str, Any]:
         return {}

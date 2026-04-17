@@ -8,9 +8,7 @@ os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
 
 import argparse
-import random
 import sys
-from datetime import datetime
 from typing import Optional
 
 import hydra
@@ -18,14 +16,11 @@ import tyro
 import numpy as np
 import torch
 import tqdm
-from omegaconf import OmegaConf
 
 import flash_rl.config as config
 import flash_rl.utils as utils
 from flash_rl.agent import create_agent
-# from flash_rl.flash_sac import create_agent
 
-# from flash_rl.common import create_logger
 from flash_rl.utils import WandbTrainerLogger
 from flash_rl.envs import create_envs
 from flash_rl.evaluation import evaluate, record_video
@@ -33,35 +28,12 @@ from flash_rl.utils import Tensor
 
 
 def run(args: argparse.Namespace) -> None:
-    # ###############################
-    # # configs
-    # ###############################
-
-    # config_path = args.config_path
-    # config_name = args.config_name
-    # overrides = args.overrides
-
-    # # eval resolver
-    # OmegaConf.register_new_resolver("eval", lambda s: eval(s))
-
-    # # initialize config
-    # hydra.initialize(version_base=None, config_path=config_path)
-    # cfg = hydra.compose(config_name=config_name, overrides=overrides)
-    # OmegaConf.resolve(cfg)
-
     cfg = tyro.extras.overridable_config_cli(config.experiment_configs)
-    ###############################
-    # seeding / configuration
-    ###############################
-
     # Set random seed
     utils.seeding(cfg.seed)
-
-    #############################
-    # envs
-    #############################
+    
+    # Create envs
     train_env, eval_env, record_env = create_envs(**cfg.env_cfg.__dict__)
-
     observation_space = train_env.observation_space
     action_space = train_env.action_space
 
@@ -193,10 +165,5 @@ def run(args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
-    # parser = argparse.ArgumentParser(allow_abbrev=False)
-    # parser.add_argument("--config_path", type=str, default="./configs")
-    # parser.add_argument("--config_name", type=str, default="flashSAC_base")
-    # parser.add_argument("--overrides", action="append", default=[])
-    # args = parser.parse_args()
     exp_cfg = tyro.extras.overridable_config_cli(config.experiment_configs)
     run(exp_cfg)

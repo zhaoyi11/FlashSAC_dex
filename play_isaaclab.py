@@ -5,65 +5,56 @@ os.environ["MKL_NUM_THREADS"] = "2"
 os.environ["NUMEXPR_NUM_THREADS"] = "2"
 
 import argparse
-import random
-from typing import MutableMapping, Optional
+from dataclasses import dataclass
+from typing import MutableMapping
 
-import hydra
 import numpy as np
-import torch
-from omegaconf import OmegaConf
+import tyro
 
-from flash_rl.agents import create_agent
-from flash_rl.envs.isaaclab import make_isaaclab_env
+import flash_rl.config as config
+import flash_rl.utils as utils
+from flash_rl.agent import create_agent
+from flash_rl.envs import make_isaaclab_env
 from flash_rl.utils import Tensor
 
 
-def play(args: argparse.Namespace) -> None:
-    config_path = args.config_path
-    config_name = args.config_name
-    overrides = args.overrides
-    checkpoint_path = args.checkpoint_path
-    num_envs = args.num_envs
-    num_episodes = args.num_episodes
+@dataclass
+class PlayConfig:
+    cfg: config.Config
+    checkpoint_path: str
+    num_envs: int = 16
+    num_episodes: int = 10
+    headless: bool = False
 
-    # Load config (same as train.py)
-    OmegaConf.register_new_resolver("eval", lambda s: eval(s))
-    hydra.initialize(version_base=None, config_path=config_path)
-    cfg = hydra.compose(config_name=config_name, overrides=overrides)
-    OmegaConf.resolve(cfg)
+    def __post_init__(self) -> None:
+        self.cfg.agent_cfg.buffer_max_length = 1
 
-    # Seeding
-    random.seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    torch.manual_seed(cfg.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(cfg.seed)
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.set_float32_matmul_precision("high")
 
-    # Create environment with rendering (headless=False)
+def play(play_cfg: PlayConfig) -> None:
+    cfg = play_cfg.cfg
+    checkpoint_path = play_cfg.checkpoint_path
+    num_envs = play_cfg.num_envs
+    num_episodes = play_cfg.num_episodes
+
+    utils.seeding(cfg.seed)
+
     env = make_isaaclab_env(
-        env_name=cfg.env.env_name,
+        env_name=cfg.env_cfg.env_name,
         num_envs=num_envs,
         seed=cfg.seed,
-        headless=False,
+        headless=play_cfg.headless,
     )
 
-    # Create agent using config (same as train.py)
     _, env_info = env.reset(random_start_init=False)
     agent = create_agent(
         observation_space=env.observation_space,
         action_space=env.action_space,
         env_info=env_info,
-        cfg=cfg.agent,
+        cfg=cfg.agent_cfg,
     )
 
-    # Load checkpoint
     agent.load(checkpoint_path)
 
-    # Play loop
     observations, _ = env.reset(random_start_init=False)
     prev_transition: MutableMapping[str, Tensor] = {"next_observation": observations}
     completed_episodes = 0
@@ -92,12 +83,5 @@ def play(args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Play a trained FlashSAC agent in IsaacLab")
-    parser.add_argument("--config_path", type=str, default="./configs")
-    parser.add_argument("--config_name", type=str, default="flashSAC_base")
-    parser.add_argument("--overrides", action="append", default=[])
-    parser.add_argument("--checkpoint_path", type=str, required=True, help="Path to agent checkpoint directory")
-    parser.add_argument("--num_envs", type=int, default=16, help="Number of parallel environments for visualization")
-    parser.add_argument("--num_episodes", type=int, default=10, help="Number of episodes to play")
-    args = parser.parse_args()
-    play(args)
+    play_cfg = tyro.cli(PlayConfig)
+    play(play_cfg)

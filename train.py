@@ -14,11 +14,13 @@ from datetime import datetime
 from typing import Optional
 
 import hydra
+import tyro
 import numpy as np
 import torch
 import tqdm
 from omegaconf import OmegaConf
 
+import flash_rl.config as config
 import flash_rl.utils as utils
 from flash_rl.agent import create_agent
 # from flash_rl.flash_sac import create_agent
@@ -31,22 +33,23 @@ from flash_rl.utils import Tensor
 
 
 def run(args: argparse.Namespace) -> None:
-    ###############################
-    # configs
-    ###############################
+    # ###############################
+    # # configs
+    # ###############################
 
-    config_path = args.config_path
-    config_name = args.config_name
-    overrides = args.overrides
+    # config_path = args.config_path
+    # config_name = args.config_name
+    # overrides = args.overrides
 
-    # eval resolver
-    OmegaConf.register_new_resolver("eval", lambda s: eval(s))
+    # # eval resolver
+    # OmegaConf.register_new_resolver("eval", lambda s: eval(s))
 
-    # initialize config
-    hydra.initialize(version_base=None, config_path=config_path)
-    cfg = hydra.compose(config_name=config_name, overrides=overrides)
-    OmegaConf.resolve(cfg)
+    # # initialize config
+    # hydra.initialize(version_base=None, config_path=config_path)
+    # cfg = hydra.compose(config_name=config_name, overrides=overrides)
+    # OmegaConf.resolve(cfg)
 
+    cfg = tyro.extras.overridable_config_cli(config.experiment_configs)
     ###############################
     # seeding / configuration
     ###############################
@@ -57,7 +60,7 @@ def run(args: argparse.Namespace) -> None:
     #############################
     # envs
     #############################
-    train_env, eval_env, record_env = create_envs(**cfg.env)
+    train_env, eval_env, record_env = create_envs(**cfg.env_cfg.__dict__)
 
     observation_space = train_env.observation_space
     action_space = train_env.action_space
@@ -75,9 +78,8 @@ def run(args: argparse.Namespace) -> None:
         observation_space=observation_space,
         action_space=action_space,
         env_info=env_info,
-        cfg=cfg.agent,
+        cfg=cfg.agent_cfg,
     )
-
     #############################
     # train
     #############################
@@ -86,18 +88,11 @@ def run(args: argparse.Namespace) -> None:
 
     # load model if given
     script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-    save_path_resolved = cfg.save_path.replace("TIMESTAMP", datetime.now().strftime("%m%d-%H%M%S"))
-    save_path_base = script_dir + "/" + save_path_resolved
-    if cfg.agent_load_path is not None:
-        load_path = os.path.join(script_dir, cfg.agent_load_path)
-        agent.load(load_path)
-    if cfg.buffer_load_path is not None:
-        load_path = os.path.join(script_dir, cfg.buffer_load_path)
-        agent.load_replay_buffer(load_path)
+    save_path_base = script_dir + "/" + cfg.save_path
 
     # initial evaluation
-    eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
-    video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
+    eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env_cfg.env_type)
+    video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env_cfg.env_type)
     logger.update_metric(**eval_info)
     logger.update_metric(**video_info)
     logger.log_metric(step=0)
@@ -112,7 +107,7 @@ def run(args: argparse.Namespace) -> None:
 
     for interaction_step in tqdm.tqdm(range(1, int(cfg.num_interaction_steps + 1)), smoothing=0.1, mininterval=0.5):
         # using env steps simplifies the comparison with the performance reported in the paper.
-        env_step = interaction_step * cfg.num_train_envs
+        env_step = interaction_step * cfg.env_cfg.num_train_envs
 
         # collect data. use random actions until agent.can_start_training()
         if agent.can_start_training() and transition is not None:
@@ -124,7 +119,7 @@ def run(args: argparse.Namespace) -> None:
         actions = np.array(actions)
         next_observations, rewards, terminateds, truncateds, env_infos = train_env.step(actions)
         next_buffer_observations = next_observations.copy()
-        for env_idx in range(cfg.num_train_envs):
+        for env_idx in range(cfg.env_cfg.num_train_envs):
             if terminateds[env_idx] or truncateds[env_idx]:
                 next_buffer_observations[env_idx] = env_infos["final_obs"][env_idx]
 
@@ -146,48 +141,47 @@ def run(args: argparse.Namespace) -> None:
         if agent.can_start_training():
             # update network
             # updates_per_interaction_step can be below 1.0
-            update_counter += cfg.updates_per_interaction_step
+            update_counter += cfg.runner_cfg.updates_per_interaction_step
             while update_counter >= 1:
                 update_info = agent.update()
                 logger.update_metric(**update_info)
                 update_counter -= 1
-
             # evaluation
-            if cfg.evaluation_per_interaction_step and interaction_step % cfg.evaluation_per_interaction_step == 0:
-                eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
+            if cfg.runner_cfg.evaluation_per_interaction_step and interaction_step % cfg.runner_cfg.evaluation_per_interaction_step == 0:
+                eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env_cfg.env_type)
                 logger.update_metric(**eval_info)
 
             # metrics
-            if cfg.metrics_per_interaction_step and interaction_step % cfg.metrics_per_interaction_step == 0:
+            if cfg.runner_cfg.metrics_per_interaction_step and interaction_step % cfg.runner_cfg.metrics_per_interaction_step == 0:
                 metrics_info = agent.get_metrics()
                 logger.update_metric(**metrics_info)
 
             # video recording
-            if cfg.recording_per_interaction_step and interaction_step % cfg.recording_per_interaction_step == 0:
-                video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
+            if cfg.runner_cfg.recording_per_interaction_step and interaction_step % cfg.runner_cfg.recording_per_interaction_step == 0:
+                video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env_cfg.env_type)
                 logger.update_metric(**video_info)
 
             # logging
-            if cfg.logging_per_interaction_step and interaction_step % cfg.logging_per_interaction_step == 0:
+            if cfg.runner_cfg.logging_per_interaction_step and interaction_step % cfg.runner_cfg.logging_per_interaction_step == 0:
                 logger.log_metric(step=env_step)
                 logger.reset()
 
             # checkpointing
             if (
-                cfg.save_checkpoint_per_interaction_step
-                and interaction_step % cfg.save_checkpoint_per_interaction_step == 0
+                cfg.runner_cfg.save_checkpoint_per_interaction_step
+                and interaction_step % cfg.runner_cfg.save_checkpoint_per_interaction_step == 0
             ):
-                save_path = os.path.join(save_path_base, f"step{interaction_step}")
+                save_path = os.path.join(cfg.save_path, f"step{interaction_step}")
                 agent.save(save_path)
 
             # save buffer
-            if cfg.save_buffer_per_interaction_step and interaction_step % cfg.save_buffer_per_interaction_step == 0:
-                save_path = os.path.join(save_path_base, f"step{interaction_step}")
+            if cfg.runner_cfg.save_buffer_per_interaction_step and interaction_step % cfg.runner_cfg.save_buffer_per_interaction_step == 0:
+                save_path = os.path.join(cfg.save_path, f"step{interaction_step}")
                 agent.save_replay_buffer(save_path)
 
     # final evaluation
-    eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env.env_type)
-    video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env.env_type)
+    eval_info = evaluate(agent, eval_env, cfg.num_eval_episodes, cfg.env_cfg.env_type)
+    video_info = record_video(agent, record_env, cfg.num_record_episodes, cfg.env_cfg.env_type)
     logger.update_metric(**eval_info)
     logger.update_metric(**video_info)
     logger.log_metric(step=env_step)
@@ -199,9 +193,10 @@ def run(args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--config_path", type=str, default="./configs")
-    parser.add_argument("--config_name", type=str, default="flashSAC_base")
-    parser.add_argument("--overrides", action="append", default=[])
-    args = parser.parse_args()
-    run(args)
+    # parser = argparse.ArgumentParser(allow_abbrev=False)
+    # parser.add_argument("--config_path", type=str, default="./configs")
+    # parser.add_argument("--config_name", type=str, default="flashSAC_base")
+    # parser.add_argument("--overrides", action="append", default=[])
+    # args = parser.parse_args()
+    exp_cfg = tyro.extras.overridable_config_cli(config.experiment_configs)
+    run(exp_cfg)

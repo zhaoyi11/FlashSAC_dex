@@ -886,15 +886,9 @@ def create_agent(
     env_info: dict[str, Any],
     cfg: Any,
 ) -> FlashSACAgent:
-    cfg_dict = OmegaConf.to_container(cfg, throw_on_missing=True, resolve=True)
-    if not isinstance(cfg_dict, dict):
-        raise ValueError("cfg must be a dictionary")
-    cfg_dict = {str(k): v for k, v in cfg_dict.items()}
-    agent_type = cfg_dict.pop("agent_type")
-
     agent: FlashSACAgent
 
-    config = FlashSACConfig(**cfg_dict)  # type: ignore
+    config = FlashSACConfig(**cfg.__dict__)  # type: ignore
     agent = FlashSACAgent(observation_space, action_space, env_info, config)
 
     return agent
